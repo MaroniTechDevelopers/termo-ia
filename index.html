@@ -797,49 +797,78 @@ function buildPDF(nome, cpf) {
   doc.setTextColor(150,150,150);
   doc.text('Assinado eletronicamente em ' + ts + ' (horário de São Paulo)', PW-ML, 291.5, {align:'right'});
 
-  const safe = nome.replace(/\s+/g,'_').replace(/[^a-zA-Z0-9_]/g,'');
+  const safe = nome.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,'_').replace(/[^a-zA-Z0-9_]/g,'');
   const nomeArq = 'Termo_Uso_IA_' + safe + '_' + now.toISOString().slice(0,10).replace(/-/g,'') + '.pdf';
 
-  // Download local
-  doc.save(nomeArq);
-
-  // Envio ao SharePoint via Power Automate
-  const paUrl = (window.POWER_AUTOMATE_URL || '').trim();
-  if (!paUrl) return;
-
+  // Gera base64 antes de qualquer I/O
   const pdfBase64 = doc.output('datauristring').split(',')[1];
+  const paUrl = (window.POWER_AUTOMATE_URL || '').trim();
+  const btnGenEl = document.getElementById('btnGen');
+
+  // Download local com fallback mobile (iOS Safari)
+  function downloadLocal() {
+    try {
+      doc.save(nomeArq);
+    } catch(e) {
+      try {
+        const blob = doc.output('blob');
+        const url  = URL.createObjectURL(blob);
+        const a    = document.createElement('a');
+        a.href = url; a.download = nomeArq; a.target = '_blank';
+        document.body.appendChild(a); a.click();
+        setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 2000);
+      } catch(e2) { console.warn('Download local falhou:', e2); }
+    }
+  }
+
+  // Sem URL do PA: apenas download + conclusão
+  if (!paUrl) {
+    downloadLocal();
+    setTimeout(() => mostrarConcluido(nome, cpf, ts), 800);
+    return;
+  }
+
+  btnGenEl.textContent = '⏳ Enviando ao SharePoint…';
+  btnGenEl.disabled = true;
+
   const payload = {
-    nome:       nome,
-    cpf:        cpf,
-    timestamp:  ts,
+    nome:        nome,
+    cpf:         cpf,
+    timestamp:   ts,
     nomeArquivo: nomeArq,
-    arquivo:    pdfBase64
+    arquivo:     pdfBase64
   };
 
-  const btnGen = document.getElementById('btnGen');
-  btnGen.textContent = '⏳ Enviando ao SharePoint…';
-  btnGen.disabled = true;
-
-  const bodyStr = JSON.stringify(payload);
+  // Timeout de 30s para redes móveis lentas
+  const ctrl  = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
 
   fetch(paUrl, {
-    method: 'POST',
+    method:  'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: bodyStr
+    body:    JSON.stringify(payload),
+    signal:  ctrl.signal
   })
   .then(res => {
+    clearTimeout(timer);
     if (res.ok || res.status === 202) {
+      downloadLocal();
       setTimeout(() => mostrarConcluido(nome, cpf, ts), 800);
     } else {
-      return res.text().then(t => { throw new Error('HTTP ' + res.status + ': ' + t); });
+      return res.text().then(t => { throw new Error('HTTP ' + res.status + ': ' + t.slice(0,200)); });
     }
   })
   .catch(err => {
+    clearTimeout(timer);
     console.error('PA error:', err);
+    downloadLocal();
     const msg = err && err.message ? err.message : String(err);
-    showToast('⚠️ Erro ao enviar: ' + msg.slice(0,120), 'warn');
-    btnGen.textContent = '📄 Gerar PDF Assinado';
-    btnGen.disabled = false;
+    const isTimeout = msg.includes('abort') || msg.includes('timeout');
+    showToast(isTimeout
+      ? '⚠️ Tempo esgotado ao enviar. PDF salvo localmente.'
+      : '⚠️ Erro ao enviar ao SharePoint: ' + msg.slice(0,100), 'warn');
+    btnGenEl.textContent = '📄 Gerar PDF Assinado';
+    btnGenEl.disabled = false;
   });
 }
 
